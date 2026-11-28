@@ -16,6 +16,12 @@ const FIREBASE_API_KEY = 'AIzaSyBtfSW3aUZBWwwSNYiPE5IYizSrg386HGE';
 // Konten der App, die verschicken dürfen (Konfektionierung und Abrechnung)
 const APP_KONTEN = ['konfektionierung@bowert-gmbh.de', 'abrechnung@bowert-gmbh.de'];
 const ABSENDER_NAME = 'BO-WERT Konfektionierung';
+// Nur an diese Empfänger wird verschickt – schützt davor, dass jemand mit einem bekannt gewordenen
+// App-Passwort über dieses Konto beliebige Mails verschickt.
+// Domains gelten inkl. Unterdomains (z. B. „eppendorf.de“ erlaubt auch „xy@mail.eppendorf.de“).
+const ERLAUBTE_DOMAINS = ['eppendorf.de', 'bowert-gmbh.de', 'bowert-entsorgung.de'];
+// Einzelne weitere Adressen (z. B. private Adresse) nur hier im Skript-Editor eintragen, nicht im öffentlichen Repo.
+const ERLAUBTE_ADRESSEN = [];
 const MAX_EMPFAENGER = 5;
 const MAX_ANHANG_BYTES = 8 * 1024 * 1024;
 const MAX_ANHAENGE = 10;
@@ -39,6 +45,7 @@ function doPost(e) {
     if (empfaenger.length > MAX_EMPFAENGER) throw new Error('Zu viele Empfänger (max. ' + MAX_EMPFAENGER + ').');
     empfaenger.forEach(function (a) {
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(a)) throw new Error('Ungültige Adresse: ' + a);
+      if (!erlaubt(a)) throw new Error('Empfänger nicht freigegeben: ' + a + ' (im Mail-Skript unter ERLAUBTE_DOMAINS/ERLAUBTE_ADRESSEN eintragen)');
     });
     const betreff = String(req.subject || '').slice(0, 200);
     if (!betreff) throw new Error('Kein Betreff.');
@@ -61,6 +68,17 @@ function doPost(e) {
   } catch (err) {
     return antwort({ ok: false, fehler: String((err && err.message) || err) });
   }
+}
+
+/** Empfänger freigegeben? (Groß-/Kleinschreibung egal) */
+function erlaubt(adresse) {
+  const a = String(adresse).trim().toLowerCase();
+  if (ERLAUBTE_ADRESSEN.map(function (x) { return String(x).trim().toLowerCase(); }).indexOf(a) >= 0) return true;
+  const domain = a.slice(a.lastIndexOf('@') + 1);
+  return ERLAUBTE_DOMAINS.some(function (d) {
+    d = String(d).trim().toLowerCase();
+    return domain === d || domain.slice(-(d.length + 1)) === '.' + d;
+  });
 }
 
 /** Prüft bei Google, ob das Token gültig ist und zu einem Konto der App gehört. */

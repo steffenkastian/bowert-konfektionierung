@@ -498,7 +498,7 @@ function viewInvoiceNew(query) {
         <div id="calc"></div>
         <form class="card form" id="f" novalidate>
           <div class="two-col">
-            ${C.field({ id: 'no', label: 'Erste Rechnungsnummer', value: store.nextInvoiceNo(), attrs: 'inputmode="numeric" autocomplete="off"' })}
+            ${C.field({ id: 'no', label: 'Erste Rechnungsnummer', value: store.nextInvoiceNo(defDate.slice(0, 4)), attrs: 'inputmode="numeric" autocomplete="off"' })}
             <div class="field"><label for="date">Rechnungsdatum</label><input id="date" class="input" type="date" value="${defDate}"></div>
           </div>
           <p class="hint" id="no-hint" style="margin-top:-8px"></p>
@@ -556,7 +556,14 @@ function viewInvoiceNew(query) {
         if (e.target.id === 'all') $$('[data-o]', root).forEach((c) => { if (!c.disabled) c.checked = e.target.checked; });
         draw();
       });
-      $('#no', root).addEventListener('input', draw);
+      // Nummernvorschlag folgt dem Jahr des Rechnungsdatums (solange die Nummer nicht von Hand geändert wurde)
+      let noTouched = false;
+      $('#no', root).addEventListener('input', () => { noTouched = true; draw(); });
+      $('#date', root).addEventListener('change', (e) => {
+        if (noTouched || !C.isIsoDate(e.target.value)) return;
+        $('#no', root).value = store.nextInvoiceNo(e.target.value.slice(0, 4));
+        draw();
+      });
       draw();
 
       // Vorschau einer einzelnen Rechnung (nur die Rechnungsseite)
@@ -589,7 +596,7 @@ function viewInvoiceNew(query) {
         const created = [];
         try {
           const start = startNo();
-          for (let i = 0; i < list.length; i++) store.checkInvoiceNo(start + i); // alle Nummern frei?
+          for (let i = 0; i < list.length; i++) store.checkInvoiceNo(start + i, fields().date); // alle Nummern frei?
           // Rechnungsdatum vor einer Lieferung? Vorher prüfen, damit nicht nach der Hälfte abgebrochen wird.
           const late = C.isIsoDate(fields().date) && list.find((b) => fields().date < b.calc.lieferdatum);
           if (late) throw new Error(`Das Rechnungsdatum liegt vor der Lieferung von Auftrag ${late.nr} (${C.fmtDay(late.calc.lieferdatum)}).`);
@@ -918,7 +925,7 @@ function viewInvoice(id) {
         <form class="card form" id="storno" hidden novalidate>
           <p style="margin-top:0">Es wird eine <b>Stornorechnung</b> mit eigener Nummer erstellt (negative Beträge). Die Lieferscheine werden wieder frei und können neu abgerechnet werden.</p>
           <div class="two-col">
-            ${C.field({ id: 'sno', label: 'Nummer der Stornorechnung', value: store.nextInvoiceNo(), attrs: 'inputmode="numeric" autocomplete="off"' })}
+            ${C.field({ id: 'sno', label: 'Nummer der Stornorechnung', value: store.nextInvoiceNo(store.localDate().slice(0, 4)), attrs: 'inputmode="numeric" autocomplete="off"' })}
             <div class="field"><label for="sdate">Datum</label><input id="sdate" class="input" type="date" value="${store.localDate()}"></div>
           </div>
           <p class="form-error" id="serr" role="alert"></p>
@@ -985,6 +992,11 @@ function viewInvoice(id) {
         } catch (ex) {
           if (ex.name !== 'AbortError') toast(`E-Rechnung fehlgeschlagen: ${ex.message}`, 'error');
         } finally { if (btn.isConnected) { btn.disabled = false; btn.innerHTML = label; } }
+      });
+      let snoTouched = false;
+      $('#sno', root)?.addEventListener('input', () => { snoTouched = true; });
+      $('#sdate', root)?.addEventListener('change', (e) => {
+        if (!snoTouched && C.isIsoDate(e.target.value)) $('#sno', root).value = store.nextInvoiceNo(e.target.value.slice(0, 4));
       });
       $('#storno-open', root)?.addEventListener('click', (e) => {
         e.currentTarget.hidden = true;

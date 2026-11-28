@@ -1073,18 +1073,28 @@ export const getInvoice = (id) => data.invoices?.get(id);
 /** 20260548 → „2026 0548“ */
 export const formatInvoiceNo = (no) => { const t = String(no || ''); return t.length === 8 ? `${t.slice(0, 4)} ${t.slice(4)}` : t; };
 
-/** Vorschlag für die nächste Nummer (der Nummernkreis wird auch außerhalb der App benutzt → beim Erstellen prüfen). */
+/**
+ * Vorschlag für die nächste Nummer im Jahr des Rechnungsdatums (JJJJ + laufende Nummer).
+ * Dezember-Rechnungen, die im Januar mit Datum im Dezember erstellt werden, laufen so im alten Jahr weiter.
+ * Der Nummernkreis wird auch außerhalb der App benutzt → beim Erstellen prüfen.
+ */
 export function nextInvoiceNo(year = new Date().getFullYear()) {
-  const used = invoices().map((i) => Number(i.no)).filter(Boolean);
-  let next = Math.max(Number(data.billing?.get('settings')?.nextInvoiceNo) || DEFAULT_INVOICE_NO, ...used.map((n) => n + 1));
-  if (Math.floor(next / 10000) < year) next = year * 10000 + 1;
-  return next;
+  year = Number(year) || new Date().getFullYear();
+  const inYear = (n) => Math.floor(n / 10000) === year;
+  const used = invoices().map((i) => Number(i.no)).filter((n) => n && inYear(n));
+  const stored = Number(data.billing?.get('settings')?.nextInvoiceNo) || DEFAULT_INVOICE_NO;
+  const base = inYear(stored) ? stored : (year === Math.floor(DEFAULT_INVOICE_NO / 10000) ? DEFAULT_INVOICE_NO : year * 10000 + 1);
+  return Math.max(base, ...used.map((n) => n + 1));
 }
 
-export function checkInvoiceNo(value) {
+/** Nummer prüfen; mit `date` muss das Jahr der Nummer zum Rechnungsdatum passen. */
+export function checkInvoiceNo(value, date = '') {
   const n = parseCount(value, 'Rechnungsnummer');
   if (!n || String(n).length !== 8) throw new Error('Die Rechnungsnummer hat 8 Ziffern, z. B. 20260548 (= 2026 0548).');
   if (data.invoices.has(String(n))) throw new Error(`Rechnung ${formatInvoiceNo(n)} gibt es schon.`);
+  if (isDate(date) && String(n).slice(0, 4) !== date.slice(0, 4)) {
+    throw new Error(`Die Rechnungsnummer ${formatInvoiceNo(n)} passt nicht zum Rechnungsdatum ${deDate(date)} – das Jahr muss gleich sein.`);
+  }
   return String(n);
 }
 
@@ -1136,7 +1146,7 @@ export function buildInvoice(list) {
  */
 export async function createInvoice({ no, date, from, to, list, extraLine = '', note = '' }) {
   if (!navigator.onLine) throw new Error('Zum Erstellen der Rechnung wird eine Internetverbindung gebraucht.');
-  no = checkInvoiceNo(no);
+  no = checkInvoiceNo(no, date);
   if (!isDate(date)) throw new Error('Bitte das Rechnungsdatum wählen.');
   if (!list.length) throw new Error('Keine Lieferscheine ausgewählt.');
   const { missing, ...calc } = buildInvoice(list);
@@ -1181,7 +1191,7 @@ export async function cancelInvoice(id, { no, date }) {
   if (!navigator.onLine) throw new Error('Zum Stornieren wird eine Internetverbindung gebraucht.');
   const orig = getInvoice(id);
   if (!orig || orig.type !== 'rechnung' || orig.status === 'storniert') throw new Error('Diese Rechnung kann nicht storniert werden.');
-  no = checkInvoiceNo(no);
+  no = checkInvoiceNo(no, date);
   if (!isDate(date)) throw new Error('Bitte das Datum wählen.');
   if (date < orig.date) throw new Error(`Die Stornorechnung kann nicht vor der Rechnung (${deDate(orig.date)}) datiert sein.`);
   const neg = (n) => round2(-n);
