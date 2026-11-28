@@ -4,7 +4,7 @@ Handy-Web-App für die Konfektionierung: Zu einer **Auftragsnummer** sofort sehe
 welche **Materialien** gebraucht werden und **wo sie im Lager liegen** – und entnommenes Material direkt auf die
 **Bestellliste** setzen. Alle Mitarbeiter arbeiten mit denselben Daten.
 
-**App:** https://steffenkastian.github.io/bowert-konfektionierung/ · Passwort: `bowert`
+**App:** https://steffenkastian.github.io/bowert-konfektionierung/ · Team-Passwort (nicht hier notiert, nur klein geschrieben)
 **Abrechnung:** https://steffenkastian.github.io/bowert-konfektionierung/abrechnung/ · eigenes langes Passwort (nicht hier notiert)
 
 ## Struktur

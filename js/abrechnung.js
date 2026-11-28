@@ -437,6 +437,9 @@ function orderBatches(notes) {
       article: store.getArticle(store.articleOf(list[0])),
       qty: list.reduce((s, d) => s + store.deliveryQty(d), 0),
       ok: calc.missing.length === 0,
+      // Lieferscheine, die der Kunde so noch nicht bekommen hat (nie verschickt bzw. nach dem Versand geändert)
+      unsent: list.filter((d) => store.deliveryState(d) === 'erstellt').map((d) => d.no),
+      changed: list.filter((d) => store.deliveryState(d) === 'geaendert').map((d) => d.no),
     };
   }).sort((a, b) => natCmp(a.nr, b.nr));
 }
@@ -485,7 +488,9 @@ function viewInvoiceNew(query) {
               <span class="pick-main"><b>Auftrag ${esc(b.nr)}</b>
                 <small>${esc(b.article?.name || 'ohne Artikel')} · ${b.bestellnr ? `Bestellnr. ${esc(b.bestellnr)}` : '<span class="warn-text">ohne Bestellnr.</span>'}</small>
                 <small>${esc(`${plural(b.list.length, 'Lieferschein', 'Lieferscheine')} (${b.list.map((d) => d.no).join(', ')})`)}</small>
-                ${b.ok ? '' : `<small class="warn-text">Preis fehlt${b.article ? ` – <a href="#/artikel/${b.article.id}">eintragen</a>` : ''}</small>`}</span>
+                ${b.ok ? '' : `<small class="warn-text">Preis fehlt${b.article ? ` – <a href="#/artikel/${b.article.id}">eintragen</a>` : ''}</small>`}
+                ${b.changed.length ? `<small class="warn-text">Nach dem Versand geändert: ${esc(b.changed.join(', '))} – korrigierte Fassung noch nicht verschickt</small>` : ''}
+                ${b.unsent.length ? `<small class="warn-text">Noch nicht verschickt: ${esc(b.unsent.join(', '))}</small>` : ''}</span>
               <span class="pick-sum"><b>${b.ok ? eur(b.calc.netto) : '–'}</b><small>${C.fmtN(b.qty)} Satz</small></span></label>
             ${b.ok ? `<button type="button" class="icon-btn small" data-prev="${esc(b.orderId)}" aria-label="Vorschau Auftrag ${esc(b.nr)}" title="Vorschau">${C.icon.pdf}</button>` : ''}
           </div>`).join('')}
@@ -585,6 +590,9 @@ function viewInvoiceNew(query) {
         try {
           const start = startNo();
           for (let i = 0; i < list.length; i++) store.checkInvoiceNo(start + i); // alle Nummern frei?
+          // Rechnungsdatum vor einer Lieferung? Vorher prüfen, damit nicht nach der Hälfte abgebrochen wird.
+          const late = C.isIsoDate(fields().date) && list.find((b) => fields().date < b.calc.lieferdatum);
+          if (late) throw new Error(`Das Rechnungsdatum liegt vor der Lieferung von Auftrag ${late.nr} (${C.fmtDay(late.calc.lieferdatum)}).`);
           // Lieferscheine, deren aktuelle Fassung noch nicht im Archiv liegt, zuerst archivieren
           const toArchive = list.flatMap((b) => b.list).filter(needsArchive);
           for (let i = 0; i < toArchive.length; i += 40) {

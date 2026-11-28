@@ -41,7 +41,11 @@ service cloud.firestore {
     match /archive/{id} {
       allow read: if isTeam() || isBilling();
       allow write: if isBilling();
-      allow create, update: if isTeam() && !invoiced(request.resource.data.deliveryId);
+      // Dokument-ID = {deliveryId}_v{version} – sonst könnte man mit einer „falschen“ deliveryId das
+      // archivierte PDF eines abgerechneten Lieferscheins überschreiben.
+      allow create, update: if isTeam()
+        && id == request.resource.data.deliveryId + '_v' + string(request.resource.data.version)
+        && !invoiced(request.resource.data.deliveryId);
       allow delete: if isTeam() && !invoiced(resource.data.deliveryId);
     }
   }

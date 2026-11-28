@@ -8,3 +8,6 @@ AlteVorlagen/
 
 # Kunden-Bestellungen (Beispiele) – nicht veröffentlichen
 Vorlage_Bestellung/
+
+# Audit-Bericht mit Sicherheitsdetails – nur lokal
+PRODUCTION_AUDIT.md

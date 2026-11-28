@@ -254,7 +254,22 @@ export function saveOrder({ id, nr, note, articleName, status = 'neu', after = '
   return data.orders.get(orderId);
 }
 
+/**
+ * Löschen nur ohne Lieferungen: Lieferscheine/gesammelte Paletten hängen über den Auftrag am Artikel und damit
+ * am Preis – ohne Auftrag wären sie nicht mehr abrechenbar und fehlten im Umsatz.
+ */
+export function deleteOrderBlocker(id) {
+  const ds = deliveries().filter((d) => d.orderId === id && (d.no || deliveryQty(d)));
+  if (!ds.length) return '';
+  const notes = ds.filter((d) => d.no).length;
+  return notes
+    ? `Auftrag hat ${notes === 1 ? 'einen Lieferschein' : `${notes} Lieferscheine`} und kann nicht gelöscht werden. Stattdessen auf „Abgeschlossen“ setzen.`
+    : 'Auftrag hat gesammelte Paletten und kann nicht gelöscht werden. Erst die Einträge löschen oder Lieferscheine erstellen.';
+}
+
 export function deleteOrder(id) {
+  const blocker = deleteOrderBlocker(id);
+  if (blocker) throw new Error(blocker);
   const batch = writeBatch(db);
   batch.delete(doc(db, 'orders', id));
   // Wer nach diesem Auftrag drankommen sollte, bleibt „als nächstes“, nur ohne Vorgänger.
@@ -290,7 +305,16 @@ export function saveArticle({ id, name, artNr = '', perPallet = '', lsText = '' 
   return data.articles.get(articleId);
 }
 
+/** Artikel mit Lieferungen (über seine Aufträge) nicht löschen – Preis und Abrechnung hängen daran. */
+export function deleteArticleBlocker(id) {
+  const orderIds = new Set(ordersWithArticle(id).map((o) => o.id));
+  const n = deliveries().filter((d) => orderIds.has(d.orderId) && (d.no || deliveryQty(d))).length;
+  return n ? 'Zu diesem Artikel gibt es schon Lieferungen – er kann nicht gelöscht werden (Preis und Abrechnung hängen daran).' : '';
+}
+
 export function deleteArticle(id) {
+  const blocker = deleteArticleBlocker(id);
+  if (blocker) throw new Error(blocker);
   const batch = writeBatch(db);
   batch.delete(doc(db, 'articles', id));
   for (const f of articleFiles(getArticle(id))) deleteFileParts(batch, f);
@@ -635,9 +659,15 @@ export function updateEntry(deliveryId, entryId, { qty, pallets }) {
   if (!old) throw new Error('Eintrag nicht gefunden.');
   assertEditable(d);
   const v = checkEntry({ qty, pallets });
-  const entries = d.entries.map((e) => (e.id === entryId ? { ...e, ...v } : e));
-  run(updateDoc(doc(db, 'deliveries', d.id), { entries, updatedAt: now() }));
-  d.entries = entries;
+  const changed = { ...old, ...v };
+  // Nur diesen Eintrag austauschen (nicht die ganze Liste schreiben) – sonst gingen Paletten verloren,
+  // die ein anderes Handy gerade gleichzeitig erfasst hat.
+  const ref = doc(db, 'deliveries', d.id);
+  const batch = writeBatch(db);
+  batch.update(ref, { entries: arrayRemove(old), updatedAt: now() });
+  batch.update(ref, { entries: arrayUnion(changed) });
+  run(batch.commit());
+  d.entries = d.entries.map((e) => (e.id === entryId ? changed : e));
   emit();
   return d;
 }
@@ -646,12 +676,15 @@ export function removeDeliveryEntry(deliveryId, entryId) {
   const d = data.deliveries.get(deliveryId);
   if (!d) return;
   assertEditable(d);
-  const rest = (d.entries || []).filter((e) => e.id !== entryId);
+  const old = (d.entries || []).find((e) => e.id === entryId);
+  if (!old) return;
+  const rest = d.entries.filter((e) => e.id !== entryId);
   if (!rest.length && !d.no) {
     run(deleteDoc(doc(db, 'deliveries', d.id)));
     data.deliveries.delete(d.id);
   } else {
-    run(updateDoc(doc(db, 'deliveries', d.id), { entries: rest, updatedAt: now() }));
+    // gezielt entfernen (gleichzeitig erfasste Einträge anderer Handys bleiben erhalten)
+    run(updateDoc(doc(db, 'deliveries', d.id), { entries: arrayRemove(old), updatedAt: now() }));
     d.entries = rest;
   }
   emit();
@@ -889,8 +922,18 @@ function withoutId(obj) {
 // ======================================================================
 
 export const VAT_RATE = 0.19;
+const VAT_PERCENT = 19;
 const DEFAULT_INVOICE_NO = 20260548;
 export const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+/** Ganzzahl a / b, kaufmännisch gerundet (halbe Einheiten von 0 weg). */
+const divHalfUp = (a, b) => Math.sign(a) * Math.floor((Math.abs(a) + b / 2) / b);
+/**
+ * Betrag in Cent = Menge × Preis (≤ 4 Nachkommastellen), exakt in Ganzzahlen gerechnet und kaufmännisch gerundet.
+ * (Mit Gleitkommazahlen wird z. B. 86 × 0,7775 = 66,865 sonst zu 66,86 statt 66,87.)
+ */
+export const lineCents = (qty, price) => divHalfUp(Math.round(Number(qty) * 10000) * Math.round(Number(price) * 10000), 1e6);
+/** Umsatzsteuer in Cent aus Netto in Cent, kaufmännisch gerundet. */
+export const vatCents = (nettoCents) => divHalfUp(nettoCents * VAT_PERCENT, 100);
 const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v || '');
 const deDate = (iso) => String(iso || '').split('-').reverse().join('.');
 
@@ -1070,13 +1113,16 @@ export function buildInvoice(list) {
   }
   const items = [...groups.values()]
     .sort((a, b) => natCmp(a.text, b.text) || a.price - b.price)
-    .map((g) => ({ ...g, total: round2(g.qty * g.price) }));
-  const netto = round2(items.reduce((s, i) => s + i.total, 0));
-  const ust = round2(netto * VAT_RATE);
+    .map((g) => ({ ...g, total: lineCents(g.qty, g.price) / 100 }));
+  // Summen exakt in Cent (keine Gleitkomma-Rundungsfehler)
+  const nettoCents = items.reduce((s, i) => s + Math.round(i.total * 100), 0);
+  const ustCents = vatCents(nettoCents);
+  const netto = nettoCents / 100;
+  const ust = ustCents / 100;
   const notes = list.map(noteData);
   const uniq = (xs) => [...new Set(xs.filter(Boolean))];
   return {
-    items, netto, ust, brutto: round2(netto + ust),
+    items, netto, ust, brutto: (nettoCents + ustCents) / 100,
     missing: [...missing.values()],
     lieferdatum: list.reduce((m, d) => (d.date > m ? d.date : m), ''),
     orderNrs: uniq(notes.map((n) => n.orderNr)),
@@ -1095,6 +1141,7 @@ export async function createInvoice({ no, date, from, to, list, extraLine = '', 
   if (!list.length) throw new Error('Keine Lieferscheine ausgewählt.');
   const { missing, ...calc } = buildInvoice(list);
   if (missing.length) throw new Error(`Preis fehlt: ${missing.join(', ')}`);
+  if (date < calc.lieferdatum) throw new Error(`Das Rechnungsdatum liegt vor der Lieferung (${deDate(calc.lieferdatum)}).`);
   const refs = list.map((d) => {
     const l = lastSent(d);
     // v: 0 = Altbestand nur mit printedQty (ohne PDF im Archiv); nachträglich archivierte Fassungen (legacy) zählen
@@ -1136,6 +1183,7 @@ export async function cancelInvoice(id, { no, date }) {
   if (!orig || orig.type !== 'rechnung' || orig.status === 'storniert') throw new Error('Diese Rechnung kann nicht storniert werden.');
   no = checkInvoiceNo(no);
   if (!isDate(date)) throw new Error('Bitte das Datum wählen.');
+  if (date < orig.date) throw new Error(`Die Stornorechnung kann nicht vor der Rechnung (${deDate(orig.date)}) datiert sein.`);
   const neg = (n) => round2(-n);
   const storno = {
     no, type: 'storno', status: 'gueltig', refNo: orig.no, date, from: orig.from, to: orig.to,

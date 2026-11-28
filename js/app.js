@@ -9,7 +9,7 @@ import { ACCEPT, prepareUpload, renderPdf, fileSize, isPdf } from './files.js';
 import { deliveryPdf } from './lieferschein.js';
 import { fillUmlagerung, readTemplate, loadFflate, digits } from './umlagerung.js';
 
-const APP_VERSION = '3.11.0';
+const APP_VERSION = '3.11.1';
 // Abrechnungs-App (abrechnung/index.html): eigenes Konto, zusätzlich Umsatz, Preise, Rechnungen.
 const IS_BILLING = store.IS_BILLING;
 const billing = IS_BILLING ? await import('./abrechnung.js') : null;
@@ -982,8 +982,10 @@ function viewOrderEdit(id, query) {
         }
       });
       $('#del', root)?.addEventListener('click', () => {
+        const blocker = store.deleteOrderBlocker(o.id);
+        if (blocker) { $('#err', root).textContent = blocker; return; }
         if (!confirm(`Auftrag ${o.nr} löschen?\n\nArtikel und Materialien bleiben erhalten.`)) return;
-        store.deleteOrder(o.id);
+        try { store.deleteOrder(o.id); } catch (ex) { $('#err', root).textContent = ex.message; return; }
         toast('Auftrag gelöscht');
         replace('#/auftraege');
       });
@@ -1371,10 +1373,12 @@ function viewArticleEdit(id, query) {
         }
       });
       $('#del', root)?.addEventListener('click', () => {
+        const blocker = store.deleteArticleBlocker(a.id);
+        if (blocker) { $('#err', root).textContent = blocker; return; }
         const n = store.ordersWithArticle(a.id).length;
         const extra = n ? `\n\nEr wird aus ${plural(n, 'Auftrag', 'Aufträgen')} entfernt.` : '';
         if (!confirm(`Artikel „${a.name}“ löschen?${extra}\n\nDie Materialien bleiben erhalten.`)) return;
-        store.deleteArticle(a.id);
+        try { store.deleteArticle(a.id); } catch (ex) { $('#err', root).textContent = ex.message; return; }
         toast('Artikel gelöscht');
         replace('#/artikel');
       });
