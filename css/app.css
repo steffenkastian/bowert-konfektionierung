@@ -1010,3 +1010,6 @@ select.input { appearance: none; -webkit-appearance: none; padding-right: 36px;
 .xr-raw summary { cursor: pointer; padding: 10px 4px; font-weight: 650; color: var(--primary); }
 .xr-raw pre { margin: 0; max-height: 420px; overflow: auto; padding: 12px; border: 1px solid var(--line); border-radius: 12px;
   background: var(--surface); font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre; }
+.imp-art-head { margin: 0 0 12px; overflow-wrap: anywhere; }
+.imp-change { margin: 2px 0 0 -8px; font-size: 14px; letter-spacing: 0; }
+#imp-art .notice { margin-bottom: 8px; }

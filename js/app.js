@@ -9,7 +9,7 @@ import { ACCEPT, prepareUpload, renderPdf, fileSize, isPdf } from './files.js';
 import { deliveryPdf } from './lieferschein.js';
 import { fillUmlagerung, readTemplate, loadFflate, digits } from './umlagerung.js';
 
-const APP_VERSION = '3.11.3';
+const APP_VERSION = '3.11.4';
 // Abrechnungs-App (abrechnung/index.html): eigenes Konto, zusätzlich Umsatz, Preise, Rechnungen.
 const IS_BILLING = store.IS_BILLING;
 const billing = IS_BILLING ? await import('./abrechnung.js') : null;
@@ -1018,12 +1018,21 @@ function impTarget() {
   return articleByArtNr(imp.d.artNr) || (imp.choice && imp.choice !== 'neu' ? store.getArticle(imp.choice) : null) || null;
 }
 
-/** Vorhandene Artikel ohne Nummer, nach Anzahl passender Materialien sortiert. */
-function impCandidates() {
+/**
+ * Alle Artikel für die Suche „Vorhandenen Artikel wählen“: mit Suchtext nach Treffer (Bezeichnung/Nummer),
+ * sonst nach Anzahl passender Materialien. Artikel mit anderer Nummer sind sichtbar, aber nicht wählbar.
+ */
+function impCandidates(q = '') {
   const want = new Set(imp.d.bom.map((b) => b.nr));
-  return store.articles().filter((a) => !a.artNr)
-    .map((a) => ({ a, hits: store.articleMaterials(a).filter((m) => want.has(digits(m.nr))).length }))
-    .sort((x, y) => y.hits - x.hits || natCmp(x.a.name, y.a.name));
+  const m = matcher(q);
+  return store.articles()
+    .map((a) => ({
+      a,
+      hits: store.articleMaterials(a).filter((x) => want.has(digits(x.nr))).length,
+      score: q.trim() ? Math.max(m(a.name), m(a.artNr)) : 1,
+    }))
+    .filter((x) => x.score > 0)
+    .sort((x, y) => y.score - x.score || Number(Boolean(x.a.artNr)) - Number(Boolean(y.a.artNr)) || y.hits - x.hits || natCmp(x.a.name, y.a.name));
 }
 
 function impMaterialRows(target) {
@@ -1067,25 +1076,33 @@ function impArticleBox(target) {
   if (byNr) {
     return `<p class="notice notice-ok">Artikelnummer ${esc(d.artNr)} gibt es schon: <a href="#/artikel/${byNr.id}"><b>${esc(byNr.name)}</b></a></p>${diff(byNr)}`;
   }
-  const cands = impCandidates();
-  const opts = cands.map(({ a, hits }) => `<option value="${a.id}"${imp.choice === a.id ? ' selected' : ''}>${esc(a.name)}${hits ? ` (${plural(hits, 'Material passt', 'Materialien passen')})` : ''}</option>`).join('');
-  return `
-    <div class="field">
-      <label for="imp-choice">Artikelnummer ${esc(d.artNr || '–')} ist noch unbekannt</label>
-      <select id="imp-choice" class="input">
-        <option value="" disabled${imp.choice ? '' : ' selected'}>Bitte wählen …</option>
-        <option value="neu"${imp.choice === 'neu' ? ' selected' : ''}>Neuen Artikel anlegen</option>
-        ${opts ? `<optgroup label="Vorhandenem Artikel die Nummer geben">${opts}</optgroup>` : ''}
-      </select>
-      ${!imp.choice && cands[0]?.hits >= 2 ? `<p class="hint">Vorschlag: <b>${esc(cands[0].a.name)}</b> hat schon ${cands[0].hits} dieser Materialien – evtl. derselbe Artikel.</p>` : ''}
-    </div>
-    ${target ? `<p class="hint">„${esc(target.name)}“ bekommt die Artikelnummer ${esc(d.artNr)}.</p>${diff(target)}`
-    : imp.choice !== 'neu' ? `<p class="hint">Neuen Artikel anlegen oder einem vorhandenen Artikel die Artikelnummer geben – „${esc(d.name)}“.</p>` : `
+  const head = `<p class="imp-art-head">Artikelnummer <b>${esc(d.artNr || '–')}</b> ist noch unbekannt – „${esc(d.name)}“</p>`;
+  const change = (label) => `<button type="button" class="link-btn imp-change" id="imp-change">${esc(label)}</button>`;
+  // Vorhandener Artikel gewählt
+  if (target) {
+    return `${head}
+      <p class="notice notice-ok">„${esc(target.name)}“ bekommt die Artikelnummer ${esc(d.artNr)}.</p>${diff(target)}
+      ${change('Anderen Artikel wählen')}`;
+  }
+  // Neuer Artikel
+  if (imp.choice === 'neu') {
+    return `${head}
       ${field({ id: 'imp-name', label: 'Artikelbezeichnung', value: imp.form?.name ?? d.name, attrs: 'autocomplete="off" autocorrect="off" spellcheck="false"' })}
       <div class="two-col">
         ${field({ id: 'imp-artnr', label: 'Artikelnummer', value: imp.form?.artNr ?? d.artNr, attrs: CODE_ATTRS })}
         ${field({ id: 'imp-per', label: 'Satz pro Palette', value: imp.form?.per ?? d.perPallet ?? '', attrs: 'inputmode="numeric" autocomplete="off"' })}
-      </div>`}`;
+      </div>
+      ${change('Doch vorhandenen Artikel wählen')}`;
+  }
+  // Noch nichts gewählt: suchen oder neu anlegen
+  const best = impCandidates().find((x) => !x.a.artNr && x.hits >= 2);
+  return `${head}
+    <div class="field">
+      <label for="imp-search">Vorhandenem Artikel die Nummer geben</label>
+      <div class="suggest-wrap"><input id="imp-search" class="input" type="search" placeholder="Bezeichnung oder Nummer" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search"></div>
+      <p class="hint" id="imp-search-hint">${best ? `Vorschlag: <b>${esc(best.a.name)}</b> hat schon ${best.hits} dieser Materialien – evtl. derselbe Artikel.` : 'Antippen zeigt die passendsten Artikel zuerst.'}</p>
+    </div>
+    <button type="button" class="btn btn-secondary btn-block" id="imp-new">${icon.plus}<span>Neuen Artikel anlegen</span></button>`;
 }
 
 function impPriceNote(target) {
@@ -1195,9 +1212,30 @@ function viewOrderImport() {
         const el = e.target;
         if (el.dataset.mat) imp.picked.mat[el.dataset.mat] = el.checked;
         if (el.dataset.plan) imp.picked.plan[el.dataset.plan] = el.checked;
-        if (el.id === 'imp-choice') { imp.choice = el.value; imp.picked = { mat: {}, plan: {} }; rerender(); }
         if (el.id === 'imp-nr') rerender();
       });
+      // Artikel wählen: suchen (alle Artikel) oder neu anlegen
+      const setChoice = (c) => { imp.choice = c; imp.picked = { mat: {}, plan: {} }; rerender(); };
+      $('#imp-new', root)?.addEventListener('click', () => setChoice('neu'));
+      $('#imp-change', root)?.addEventListener('click', () => setChoice(''));
+      const search = $('#imp-search', root);
+      if (search) {
+        attachSuggest(search, {
+          source: (q) => impCandidates(q).map(({ a, hits }) => ({
+            label: a.name,
+            sub: [a.artNr ? `hat schon Nr. ${a.artNr}` : 'ohne Artikelnummer', hits ? plural(hits, 'Material passt', 'Materialien passen') : ''].filter(Boolean).join(' · '),
+            a,
+          })),
+          onPick: ({ a }) => {
+            if (a.artNr) {
+              $('#imp-search-hint', root).innerHTML = `<span class="warn-text">„${esc(a.name)}“ hat schon die Artikelnummer ${esc(a.artNr)}. Ein Artikel kann nur eine Artikelnummer haben.</span>`;
+              return;
+            }
+            setChoice(a.id);
+          },
+          max: 12,
+        });
+      }
       $('#imp-reset', root).addEventListener('click', () => { imp = null; render(); });
       $('#imp-go', root).addEventListener('click', async (e) => {
         const btn = e.currentTarget;
@@ -1219,7 +1257,7 @@ function viewOrderImport() {
             const artNr = String(f.artNr || '').trim();
             if (!name) throw new Error('Bitte eine Artikelbezeichnung eingeben.');
             const dupe = store.findArticleByName(name);
-            if (dupe) throw new Error(`Artikel „${dupe.name}“ gibt es schon – oben „Vorhandenem Artikel die Nummer geben“ wählen oder anders benennen.`);
+            if (dupe) throw new Error(`Artikel „${dupe.name}“ gibt es schon – oben „Doch vorhandenen Artikel wählen“ und ihn suchen oder anders benennen.`);
             if (articleByArtNr(digits(artNr)) || store.findArticleByNr(artNr)) throw new Error(`Die Artikelnummer ${artNr} ist schon vergeben.`);
             const per = store.parseCount(f.per, 'Satz pro Palette');
             if (per === 0) throw new Error('Satz pro Palette: bitte mindestens 1 eingeben (oder leer lassen).');
