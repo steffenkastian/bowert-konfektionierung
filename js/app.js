@@ -9,7 +9,7 @@ import { ACCEPT, prepareUpload, renderPdf, fileSize, isPdf } from './files.js';
 import { deliveryPdf } from './lieferschein.js';
 import { fillUmlagerung, readTemplate, loadFflate, digits } from './umlagerung.js';
 
-const APP_VERSION = '3.11.2';
+const APP_VERSION = '3.11.3';
 // Abrechnungs-App (abrechnung/index.html): eigenes Konto, zusätzlich Umsatz, Preise, Rechnungen.
 const IS_BILLING = store.IS_BILLING;
 const billing = IS_BILLING ? await import('./abrechnung.js') : null;
@@ -1047,7 +1047,7 @@ function impPlanRows(target) {
   const names = new Set(store.articleFiles(target).map((f) => norm(f.name)));
   return imp.d.plans.map((p, i) => {
     const exists = names.has(norm(p.name));
-    const checked = imp.picked.plan[i] ?? !exists;
+    const checked = imp.picked.plan[i] ?? false; // nichts vorab anhaken – selbst auswählen
     return `<label class="pick-row"><input type="checkbox" data-plan="${i}" ${checked ? 'checked' : ''}>
       ${imp.thumbs[i] ? `<img class="imp-thumb" src="${imp.thumbs[i]}" alt="">` : `<span class="imp-thumb">${icon.pdf}</span>`}
       <span class="pick-main"><b>${esc(p.name)}</b>
@@ -1177,7 +1177,8 @@ function viewOrderImport() {
         <p class="hint">Gewünschte Materialien anhaken. Neues Material wird ohne Lagerort angelegt, vorhandenes behält seinen Lagerort.</p>` : ''}
 
       ${d.plans.length ? `${sectionTitle('Pläne als Packhinweise', d.plans.length)}
-        <div class="card pick-list imp-list" id="imp-plans">${impPlanRows(target)}</div>` : '<p class="hint">Kein Beladungsplan / Packplan im PDF gefunden.</p>'}
+        <div class="card pick-list imp-list" id="imp-plans">${impPlanRows(target)}</div>
+        <p class="hint">Gewünschte Pläne anhaken – sie werden als eigene PDF an den Artikel gehängt.</p>` : '<p class="hint">Kein Beladungsplan / Packplan im PDF gefunden.</p>'}
 
       <p class="form-error" id="err" role="alert"></p>
       <button type="button" class="btn btn-primary btn-block" id="imp-go">${icon.check}<span>${existing ? 'Übernehmen' : 'Alles anlegen'}</span></button>`,
