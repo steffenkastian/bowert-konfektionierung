@@ -1013,3 +1013,15 @@ select.input { appearance: none; -webkit-appearance: none; padding-right: 36px;
 .imp-art-head { margin: 0 0 12px; overflow-wrap: anywhere; }
 .imp-change { margin: 2px 0 0 -8px; font-size: 14px; letter-spacing: 0; }
 #imp-art .notice { margin-bottom: 8px; }
+.kind-seg button b { margin-left: 4px; font-weight: 700; color: var(--muted); }
+.check-field { display: flex; align-items: flex-start; gap: 12px; margin: 4px 0 16px; cursor: pointer; }
+.check-field input { width: 22px; height: 22px; margin: 2px 0 0; flex: none; accent-color: var(--primary); }
+.check-field span { display: flex; flex-direction: column; }
+.check-field small { color: var(--muted); font-size: 13.5px; }
+/* ---------- Altdaten übernehmen ---------- */
+.alt-arts { padding: 4px 16px; }
+.alt-art { display: grid; gap: 8px; padding: 12px 0; }
+.alt-art + .alt-art { border-top: 1px solid var(--line); }
+.alt-art-main { display: flex; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }
+.alt-art-main small { color: var(--muted); font-size: 13px; }
+.alt-art.is-open select { border-color: var(--warn, #b45309); }

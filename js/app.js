@@ -9,7 +9,7 @@ import { ACCEPT, prepareUpload, renderPdf, fileSize, isPdf } from './files.js';
 import { deliveryPdf } from './lieferschein.js';
 import { fillUmlagerung, readTemplate, loadFflate, digits } from './umlagerung.js';
 
-const APP_VERSION = '3.11.4';
+const APP_VERSION = '3.12.0';
 // Abrechnungs-App (abrechnung/index.html): eigenes Konto, zusätzlich Umsatz, Preise, Rechnungen.
 const IS_BILLING = store.IS_BILLING;
 const billing = IS_BILLING ? await import('./abrechnung.js') : null;
@@ -164,6 +164,7 @@ const routes = [
   [route(`eintrag/neu${Q}`), (q) => viewEntryEdit(null, null, q)],
   [route(`eintrag/${ID}/${ID}`), (did, eid) => viewEntryEdit(did, eid)],
   [route('mehr'), () => viewMore()],
+  [route('altdaten'), () => viewAltdaten()],
 ];
 
 function render() {
@@ -193,6 +194,7 @@ function mount(view) {
   $('#topbar-action').innerHTML = view.action
     ?? (view.back ? '' : `<a class="icon-btn" href="#/mehr" aria-label="Mehr: Datensicherung, Abmelden" title="Mehr">${icon.gear}</a>`);
   const main = $('#main');
+  main.onchange = null; // Handler der vorigen Ansicht entfernen
   main.innerHTML = view.html;
   for (const tab of $$('.tab')) {
     const active = tab.dataset.tab === view.tab;
@@ -658,13 +660,20 @@ function viewOrders() {
   return {
     title: 'Aufträge',
     tab: 'auftraege',
-    html: `${filterField('Aufträge filtern …', 'auftraege')}<div class="chips-row" id="status-filter"></div><div id="list"></div>
+    html: `<div class="seg kind-seg" role="group" aria-label="Auftragsart" id="kind-seg"></div>
+      ${filterField('Aufträge filtern …', 'auftraege')}<div class="chips-row" id="status-filter"></div><div id="list"></div>
       <a class="fab" href="#/auftrag/neu" aria-label="Neuer Auftrag">${icon.plus}</a>`,
     mount(root) {
       const draw = () => {
         const q = state.filter.auftraege;
         const m = matcher(q);
-        const all = store.orders();
+        // Umschalter: Kugelschreiber-Aufträge (Artikel als „Kuli“ markiert) getrennt von den übrigen
+        const kuli = store.orders().filter(store.isKuliOrder);
+        const kind = kuli.length && prefs.orderKind === 'kuli' ? 'kuli' : 'standard';
+        $('#kind-seg', root).hidden = !kuli.length;
+        $('#kind-seg', root).innerHTML = kuli.length ? [['standard', 'Aufträge', store.orders().length - kuli.length], ['kuli', 'Kulis', kuli.length]]
+          .map(([k, l, n]) => `<button type="button" data-kind="${k}" aria-pressed="${k === kind}">${l} <b>${n}</b></button>`).join('') : '';
+        const all = store.orders().filter((o) => store.isKuliOrder(o) === (kind === 'kuli'));
         const count = (s) => all.filter((o) => s === 'alle' || store.orderStatus(o) === s).length;
         const current = prefs.orderFilter || 'alle';
         $('#status-filter', root).innerHTML = ['alle', ...store.ORDER_STATUSES].map((s) => `
@@ -682,6 +691,13 @@ function viewOrders() {
         const b = e.target.closest('[data-filter]');
         if (!b) return;
         prefs.orderFilter = b.dataset.filter;
+        savePrefs();
+        draw();
+      });
+      $('#kind-seg', root).addEventListener('click', (e) => {
+        const b = e.target.closest('[data-kind]');
+        if (!b) return;
+        prefs.orderKind = b.dataset.kind;
         savePrefs();
         draw();
       });
@@ -906,6 +922,8 @@ function viewOrderEdit(id, query) {
           ${field({ id: 'menge', label: 'Satz im Auftrag', optional: true, value: o?.menge ?? '', placeholder: 'z. B. 1872', attrs: 'inputmode="numeric" autocomplete="off" enterkeyhint="next"' })}
           ${field({ id: 'bestellnr', label: 'Bestellnummer', optional: true, value: o?.bestellnr, placeholder: 'z. B. 630-197844', attrs: `${CODE_ATTRS} enterkeyhint="next"` })}
         </div>
+        ${o ? field({ id: 'prev', label: 'Bereits geliefert vor der App', optional: true, value: o.prevQty ?? '', placeholder: 'Satz aus dem alten System',
+    attrs: 'inputmode="numeric" autocomplete="off"', hint: 'Zählt im Fortschritt und auf dem Lieferschein bei „Gesamtliefermenge bisher“ – kein Lieferschein, wird nicht abgerechnet.' }) : ''}
         ${field({ id: 'note', label: 'Notiz', optional: true, value: o?.note, placeholder: 'z. B. Kunde', attrs: 'autocomplete="off" enterkeyhint="done"' })}
         <div class="field"><span class="label">Status</span>${statusSeg(initialStatus)}</div>
         <div class="field" id="after-field"${initialStatus === 'naechstes' ? '' : ' hidden'}>
@@ -973,7 +991,8 @@ function viewOrderEdit(id, query) {
         try {
           const after = status === 'naechstes' ? $('#after', root).value : '';
           const saved = store.saveOrder({ id: o?.id, nr: nr.value, note: note.value, articleName: art.value, status, after,
-            menge: $('#menge', root).value, bestellnr: $('#bestellnr', root).value });
+            menge: $('#menge', root).value, bestellnr: $('#bestellnr', root).value,
+            ...($('#prev', root) ? { prevQty: $('#prev', root).value } : {}) });
           toast(presetAfter && after === presetAfter ? `${saved.nr} kommt nach ${store.getOrder(after)?.nr}` : 'Auftrag gespeichert');
           if (o || (presetAfter && after === presetAfter)) back(o ? `#/auftrag/${saved.id}` : `#/auftrag/${presetAfter}`);
           else replace(`#/auftrag/${saved.id}`);
@@ -1208,12 +1227,13 @@ function viewOrderImport() {
         };
       };
       const rerender = () => { keepForm(); const y = window.scrollY; render(); window.scrollTo(0, y); };
-      root.addEventListener('change', (e) => {
+      // genau ein Handler (root = #main bleibt beim Neuzeichnen bestehen → addEventListener würde sich ansammeln)
+      root.onchange = (e) => {
         const el = e.target;
         if (el.dataset.mat) imp.picked.mat[el.dataset.mat] = el.checked;
         if (el.dataset.plan) imp.picked.plan[el.dataset.plan] = el.checked;
         if (el.id === 'imp-nr') rerender();
-      });
+      };
       // Artikel wählen: suchen (alle Artikel) oder neu anlegen
       const setChoice = (c) => { imp.choice = c; imp.picked = { mat: {}, plan: {} }; rerender(); };
       $('#imp-new', root)?.addEventListener('click', () => setChoice('neu'));
@@ -1393,6 +1413,8 @@ function viewArticleEdit(id, query) {
           <textarea id="lstext" class="input textarea" rows="2" placeholder="${esc(a ? store.lsTextOf({ name: a.name }) : 'Konfektionierung - <Artikelbezeichnung>')}">${esc(a?.lsText || '')}</textarea>
           <p class="hint">Leer lassen = „Konfektionierung - Artikelbezeichnung“.</p>
         </div>
+        <label class="check-field"><input type="checkbox" id="kuli" ${a?.kuli ? 'checked' : ''}>
+          <span><b>Kuli-Artikel</b><small>Aufträge erscheinen in der Auftragsliste unter „Kulis“.</small></span></label>
         <p class="form-error" id="err" role="alert"></p>
         <button class="btn btn-primary btn-block" type="submit">Speichern</button>
       </form>
@@ -1403,7 +1425,7 @@ function viewArticleEdit(id, query) {
       $('#f', root).addEventListener('submit', (e) => {
         e.preventDefault();
         try {
-          const saved = store.saveArticle({ id: a?.id, name: name.value, artNr: $('#artnr', root).value, perPallet: $('#per', root).value, lsText: $('#lstext', root).value });
+          const saved = store.saveArticle({ id: a?.id, name: name.value, artNr: $('#artnr', root).value, perPallet: $('#per', root).value, lsText: $('#lstext', root).value, kuli: $('#kuli', root).checked });
           toast('Artikel gespeichert');
           if (a) back(`#/artikel/${saved.id}`);
           else replace(`#/artikel/${saved.id}`);
@@ -1576,7 +1598,7 @@ function progressHtml(o) {
       ${p.total ? `<span class="progress-pct">${Math.round((p.done / p.total) * 100)} %</span>` : ''}</div>
     ${p.total ? `<div class="bar"><span class="bar-done" style="width:${dPct}%"></span><span class="bar-open" style="width:${oPct}%"></span></div>` : ''}
     <div class="progress-legend">
-      <span class="lg lg-done">${fmtN(p.delivered)} auf Lieferscheinen</span>
+      <span class="lg lg-done">${p.prev ? `${fmtN(p.delivered)} geliefert (davon ${fmtN(p.prev)} vor der App)` : `${fmtN(p.delivered)} auf Lieferscheinen`}</span>
       ${p.open ? `<span class="lg lg-open">${fmtN(p.open)} gesammelt</span>` : ''}
       ${p.total && p.total > p.done ? `<span class="lg">noch ${fmtN(p.total - p.done)}</span>` : ''}
     </div>
@@ -2855,6 +2877,7 @@ function viewMore() {
           Änderungen erscheinen sofort auf allen Handys.</p>
         <p>Ohne Empfang funktioniert die App weiter – Änderungen werden übertragen, sobald wieder Verbindung besteht.</p>
         <button type="button" class="btn btn-secondary btn-block" id="export">${icon.download}<span>Sicherungskopie herunterladen</span></button>
+        <a class="btn btn-secondary btn-block" href="#/altdaten" style="margin-top:10px">Altdaten übernehmen (altes System)</a>
       </div>
 
       ${isInstalled() ? '' : `${sectionTitle('Als App aufs Handy')}
@@ -2918,6 +2941,210 @@ function viewMore() {
         } catch (ex) { $('#ls-err', root).textContent = ex.message; }
       });
       $('#logout', root).addEventListener('click', logout);
+    },
+  };
+}
+
+// ======================================================================
+// Altdaten übernehmen (einmalig): Aufträge + „vor der App geliefert“ aus dem alten System
+// Datei: { app: 'bowert-altdaten', articles: [{ key, name, lsText, perPallet, kuli }],
+//          orders: [{ nr, bestellnr, menge, prevQty, articleKey }], skipped: [{ nr, grund }] }
+// Nichts wird überschrieben: bestehende Aufträge bekommen nur, was fehlt.
+// ======================================================================
+
+let alt = null; // { name, data, map: { articleKey: articleId | 'neu' }, done }
+const str = (v) => (v == null ? '' : String(v).trim());
+
+/** Eindeutige Zuordnung eines alten Artikels: gleicher Name oder gleicher Lieferscheintext. */
+function altGuess(x) {
+  const byName = store.articles().filter((a) => norm(a.name) === norm(x.name));
+  if (byName.length === 1) return byName[0].id;
+  const byLs = x.lsText ? store.articles().filter((a) => norm(store.lsTextOf(a)) === norm(x.lsText)) : [];
+  return byLs.length === 1 ? byLs[0].id : '';
+}
+
+/** Artikel nach Ähnlichkeit (gemeinsame Zahlen, Textteile) – für die Auswahlliste. */
+function altRanked(x) {
+  const nums = (t) => new Set((String(t || '').toLowerCase().replace(/µ/g, 'u').match(/\d+(?:[.,]\d+)?/g) || []).map((n) => n.replace(',', '.')));
+  const want = nums(`${x.name} ${x.lsText}`);
+  const m = matcher(x.name);
+  return store.articles()
+    .map((a) => {
+      const have = nums(`${a.name} ${store.lsTextOf(a)}`);
+      return { a, score: [...want].filter((n) => have.has(n)).length * 2 + m(a.name) + (Boolean(a.kuli) === Boolean(x.kuli) ? 0.5 : 0) };
+    })
+    .sort((p, q) => q.score - p.score || natCmp(p.a.name, q.a.name));
+}
+
+function altNewStatus(y) {
+  if (y.prevQty && y.menge && y.prevQty >= y.menge) return 'fertig';
+  return y.prevQty ? 'arbeit' : 'neu';
+}
+
+/** Was beim Übernehmen passieren würde. */
+function altPlan() {
+  const { data, map } = alt;
+  const art = Object.fromEntries(data.articles.map((x) => [x.key, x]));
+  const problems = [];
+  for (const x of data.articles) {
+    if (!map[x.key]) problems.push(`Artikel „${x.name}“ zuordnen`);
+    else if (map[x.key] === 'neu' && store.findArticleByName(x.name)) problems.push(`Artikel „${x.name}“ gibt es schon – bitte ihn wählen statt „neu“`);
+  }
+  const newOrders = [];
+  const updates = [];
+  const unchanged = [];
+  for (const y of data.orders) {
+    const o = store.findOrderByNr(y.nr);
+    if (!o) { newOrders.push({ y, x: art[y.articleKey], status: altNewStatus(y) }); continue; }
+    const fill = {};
+    if (!str(o.bestellnr) && y.bestellnr) fill.bestellnr = y.bestellnr;
+    if (o.menge == null && y.menge != null) fill.menge = y.menge;
+    if (o.prevQty == null && y.prevQty) fill.prevQty = y.prevQty;
+    if (!store.getArticle(o.articleId)) fill.article = art[y.articleKey]?.name;
+    (Object.keys(fill).length ? updates : unchanged).push({ y, o, fill });
+  }
+  const kuliSet = data.articles.filter((x) => x.kuli && map[x.key] && map[x.key] !== 'neu' && !store.getArticle(map[x.key])?.kuli);
+  return { problems, newOrders, updates, unchanged, kuliSet, newArticles: data.articles.filter((x) => map[x.key] === 'neu') };
+}
+
+function viewAltdaten() {
+  const base = { title: 'Altdaten übernehmen', back: '#/mehr', form: true };
+  if (!alt) {
+    return {
+      ...base,
+      html: `
+        <div class="card box">
+          <p>Einmalige Übernahme aus dem alten System (Datei <b>altdaten-2026.json</b>). Erst kommt eine
+            <b>Vorschau</b> – geschrieben wird erst mit „Übernehmen“. Vorher wird automatisch eine Sicherungskopie heruntergeladen.</p>
+          <label class="btn btn-primary btn-block">${icon.upload}<span>Datei wählen</span>
+            <input type="file" id="alt-file" accept=".json,application/json" hidden></label>
+          <p class="form-error" id="err" role="alert"></p>
+        </div>`,
+      mount(root) {
+        $('#alt-file', root).addEventListener('change', async (e) => {
+          const f = e.target.files[0];
+          if (!f) return;
+          try {
+            const data = JSON.parse(await f.text());
+            if (data.app !== 'bowert-altdaten' || !Array.isArray(data.orders) || !Array.isArray(data.articles)) throw new Error('Das ist keine Altdaten-Datei.');
+            alt = { name: f.name, data, map: Object.fromEntries(data.articles.map((x) => [x.key, altGuess(x)])), done: null };
+            render();
+          } catch (ex) { $('#err', root).textContent = ex.message.startsWith('Unexpected') ? 'Die Datei ist kein gültiges JSON.' : ex.message; }
+        });
+      },
+    };
+  }
+  if (alt.done) {
+    const d = alt.done;
+    return {
+      ...base,
+      html: `<p class="notice notice-ok">Übernommen: ${plural(d.newOrders, 'neuer Auftrag', 'neue Aufträge')}, ${plural(d.updates, 'Auftrag', 'Aufträge')} ergänzt,
+          ${plural(d.newArticles, 'neuer Artikel', 'neue Artikel')}${d.kuli ? `, ${plural(d.kuli, 'Artikel', 'Artikel')} als Kuli markiert` : ''}.</p>
+        <p class="hint">Die Sicherungskopie von vorher liegt im Download-Ordner.</p>
+        <a class="btn btn-secondary btn-block" href="#/auftraege">Zu den Aufträgen</a>
+        <button type="button" class="btn btn-secondary btn-block" id="alt-close">Fertig</button>`,
+      mount(root) { $('#alt-close', root).addEventListener('click', () => { alt = null; replace('#/mehr'); }); },
+    };
+  }
+
+  const { data, map } = alt;
+  const plan = altPlan();
+  const count = (key) => data.orders.filter((y) => y.articleKey === key).length;
+  const artName = (key) => data.articles.find((x) => x.key === key)?.name || key;
+  const target = (key) => (map[key] === 'neu' ? `neu: ${artName(key)}` : store.getArticle(map[key])?.name || '–');
+  const n = (v) => (v == null || v === '' ? '–' : fmtN(v));
+  const fillText = (f) => [f.bestellnr ? `Bestellnr. ${f.bestellnr}` : '', f.menge != null ? `Menge ${fmtN(f.menge)}` : '',
+    f.prevQty ? `vor der App ${fmtN(f.prevQty)}` : '', f.article ? `Artikel ${f.article}` : ''].filter(Boolean).join(' · ');
+  return {
+    ...base,
+    html: `
+      <div class="card kvs">
+        <div class="kv"><span>Datei</span><span>${esc(alt.name)}</span></div>
+        <div class="kv"><span>Inhalt</span><span>${esc(data.quelle || '')}</span></div>
+        <div class="kv"><span>Aufträge</span><span><b>${plan.newOrders.length}</b> neu · <b>${plan.updates.length}</b> ergänzen · ${plan.unchanged.length} unverändert</span></div>
+      </div>
+      ${data.skipped?.length ? `<p class="hint">Ausgelassen: ${esc(data.skipped.map((s) => `${s.nr} (${s.grund})`).join(', '))}</p>` : ''}
+
+      ${sectionTitle('Artikel zuordnen', data.articles.length)}
+      <div class="card alt-arts">${data.articles.map((x) => {
+        const ranked = altRanked(x);
+        const opt = (a) => `<option value="${a.id}"${map[x.key] === a.id ? ' selected' : ''}>${esc(a.name)}${a.kuli ? ' (Kuli)' : ''}</option>`;
+        return `<div class="alt-art${map[x.key] ? '' : ' is-open'}">
+          <div class="alt-art-main"><b>${esc(x.name)}</b>
+            <small>${esc([x.lsText, x.perPallet ? `${fmtN(x.perPallet)} Satz/Pal` : '', x.kuli ? 'Kuli' : '', plural(count(x.key), 'Auftrag', 'Aufträge')].filter(Boolean).join(' · '))}</small></div>
+          <select class="input" data-art="${esc(x.key)}" aria-label="Zuordnung für ${esc(x.name)}">
+            <option value=""${map[x.key] ? '' : ' selected'} disabled>Bitte wählen …</option>
+            <option value="neu"${map[x.key] === 'neu' ? ' selected' : ''}>Neu anlegen: ${esc(x.name)}</option>
+            <optgroup label="Ähnlich">${ranked.filter((r) => r.score >= 1).slice(0, 8).map((r) => opt(r.a)).join('')}</optgroup>
+            <optgroup label="Alle Artikel">${ranked.slice().sort((p, q) => natCmp(p.a.name, q.a.name)).map((r) => opt(r.a)).join('')}</optgroup>
+          </select>
+        </div>`;
+      }).join('')}</div>
+
+      ${sectionTitle('Neue Aufträge', plan.newOrders.length)}
+      ${plan.newOrders.length ? `<div class="card table-card"><table class="tbl">
+        <thead><tr><th>Auftrag</th><th class="num">Menge</th><th class="num">vor App</th></tr></thead>
+        <tbody>${plan.newOrders.map(({ y, status }) => `<tr><td><b>${esc(y.nr)}</b><small>${esc(target(y.articleKey))} · ${esc(STATUS_LABEL[status])}${y.bestellnr ? ` · ${esc(y.bestellnr)}` : ''}</small></td>
+          <td class="num">${n(y.menge)}</td><td class="num">${n(y.prevQty)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="hint">Keine.</p>'}
+
+      ${sectionTitle('Bestehende Aufträge ergänzen', plan.updates.length)}
+      ${plan.updates.length ? `<ul class="card list">${plan.updates.map(({ o, fill }) => row({
+        href: `#/auftrag/${o.id}`, title: esc(o.nr), sub: esc(fillText(fill)),
+      })).join('')}</ul>` : '<p class="hint">Keine.</p>'}
+      ${plan.unchanged.length ? `<p class="hint">Schon vollständig in der App (bleiben unverändert): ${esc(plan.unchanged.map(({ o }) => o.nr).join(', '))}</p>` : ''}
+      ${plan.kuliSet.length ? `<p class="hint">Werden als <b>Kuli</b> markiert: ${esc(plan.kuliSet.map((x) => store.getArticle(map[x.key])?.name).join(', '))}</p>` : ''}
+
+      ${plan.problems.length ? `<p class="notice">${plan.problems.map(esc).join('<br>')}</p>` : ''}
+      <p class="form-error" id="err" role="alert"></p>
+      <button type="button" class="btn btn-primary btn-block" id="alt-go" ${plan.problems.length ? 'disabled' : ''}>${icon.check}<span>Übernehmen</span></button>
+      <button type="button" class="btn btn-secondary btn-block" id="alt-cancel">Abbrechen</button>`,
+    mount(root) {
+      const rerender = () => { const y = window.scrollY; render(); window.scrollTo(0, y); };
+      // genau ein Handler (root = #main bleibt beim Neuzeichnen bestehen → addEventListener würde sich ansammeln)
+      root.onchange = (e) => {
+        const key = e.target.dataset?.art;
+        if (!key) return;
+        alt.map[key] = e.target.value;
+        rerender();
+      };
+      $('#alt-cancel', root).addEventListener('click', () => { alt = null; replace('#/mehr'); });
+      $('#alt-go', root).addEventListener('click', () => {
+        const p = altPlan();
+        if (p.problems.length) return;
+        if (!confirm(`${plural(p.newOrders.length, 'Auftrag', 'Aufträge')} anlegen, ${plural(p.updates.length, 'Auftrag', 'Aufträge')} ergänzen, ${plural(p.newArticles.length, 'Artikel', 'Artikel')} neu anlegen?\n\nVorher wird eine Sicherungskopie heruntergeladen.`)) return;
+        try {
+          // 1. Sicherung des jetzigen Stands
+          downloadFile(new File([store.exportJSON()], `sicherung-vor-altdaten-${store.localDate()}.json`, { type: 'application/json' }));
+          // 2. Artikel
+          const idOf = {};
+          for (const x of data.articles) {
+            if (map[x.key] === 'neu') {
+              idOf[x.key] = store.saveArticle({ name: x.name, perPallet: x.perPallet ?? '', lsText: x.lsText || '', kuli: Boolean(x.kuli) }).id;
+            } else {
+              idOf[x.key] = map[x.key];
+              const a = store.getArticle(map[x.key]);
+              if (x.kuli && !a.kuli) store.saveArticle({ id: a.id, name: a.name, artNr: a.artNr || '', perPallet: a.perPallet ?? '', lsText: a.lsText || '', kuli: true });
+            }
+          }
+          // 3. Neue Aufträge
+          for (const { y, status } of p.newOrders) {
+            store.saveOrder({ nr: y.nr, articleName: store.getArticle(idOf[y.articleKey]).name, bestellnr: y.bestellnr || '',
+              menge: y.menge ?? '', prevQty: y.prevQty ?? '', status });
+          }
+          // 4. Bestehende Aufträge: nur Fehlendes ergänzen
+          for (const { y, o } of p.updates) {
+            const a = store.getArticle(o.articleId) || store.getArticle(idOf[y.articleKey]);
+            store.saveOrder({ id: o.id, nr: o.nr, note: o.note, articleName: a.name, status: store.orderStatus(o), after: o.after || '',
+              bestellnr: str(o.bestellnr) || y.bestellnr || '', menge: o.menge ?? y.menge ?? '', prevQty: o.prevQty ?? y.prevQty ?? '' });
+          }
+          alt.done = { newOrders: p.newOrders.length, updates: p.updates.length, newArticles: p.newArticles.length, kuli: p.kuliSet.length };
+          toast('Altdaten übernommen');
+          render();
+        } catch (ex) {
+          console.error(ex);
+          $('#err', root).textContent = `Abgebrochen: ${ex.message}`;
+        }
+      });
     },
   };
 }

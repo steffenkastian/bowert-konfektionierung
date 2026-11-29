@@ -11,3 +11,6 @@ Vorlage_Bestellung/
 
 # Audit-Bericht mit Sicherheitsdetails – nur lokal
 PRODUCTION_AUDIT.md
+
+# Sicherungen der Live-Daten (Geschäftsdaten) – nur lokal
+Sicherungen/

@@ -1,14 +1,17 @@
 // Datenhaltung: Firebase Firestore (online, für alle Mitarbeiter gemeinsam, mit Offline-Cache).
 //
 // Struktur:
-//   orders/{id}     { nr, articleId, note, status, after, bestellnr, menge, labels, labelsAt }
+//   orders/{id}     { nr, articleId, note, status, after, bestellnr, menge, prevQty, labels, labelsAt }
+//                   prevQty: Satz, die schon vor der App geliefert wurden (altes System) – zählt im Fortschritt
+//                   und bei „Gesamtliefermenge bisher“, ist aber kein Lieferschein und wird nicht abgerechnet
 //                   labels: Etiketten „“ (noch nichts) | „bestellt“ | „gedruckt“
 //                   nr: die 6 Ziffern nach „630-“ (auf dem Lieferschein steht „630-“ davor)
 //                   menge: Satz, die zum Auftrag gehören (optional)
 //                   status: „neu“ (nicht begonnen) | „naechstes“ (als nächstes) | „arbeit“ (in Arbeit)
 //                           | „fertig“ (abgeschlossen)
 //                   after: bei „naechstes“ die ID des laufenden Auftrags, nach dem er drankommt („“ = keiner)
-//   articles/{id}   { name, artNr, materialIds: [], files: [], perPallet, lsText }
+//   articles/{id}   { name, artNr, materialIds: [], files: [], perPallet, lsText, kuli }
+//                   kuli: true = Kugelschreiber-Artikel → Aufträge erscheinen in der Auftragsliste unter „Kulis“
 //                   artNr = Artikelnummer (optional, eindeutig)
 //                   Artikelbezeichnung (z. B. „5er“) → Materialien; perPallet = Satz pro Palette,
 //                   lsText = Text auf dem Lieferschein (leer → „Konfektionierung - <Bezeichnung>“)
@@ -222,10 +225,11 @@ export function setOrderLabels(id, state) {
   emit();
 }
 
-export function saveOrder({ id, nr, note, articleName, status = 'neu', after = '', bestellnr = '', menge = '' }) {
+export function saveOrder({ id, nr, note, articleName, status = 'neu', after = '', bestellnr = '', menge = '', prevQty }) {
   nr = shortNr(nr).replace(/\s/g, '');
   if (nr && !/^\d{6}$/.test(nr)) throw new Error('Die Auftragsnummer hat 6 Ziffern (ohne „630-“), z. B. 231084.');
   const satz = parseCount(menge, 'Satz im Auftrag');
+  const prevSatz = prevQty === undefined ? undefined : parseCount(prevQty, 'Bereits geliefert');
   articleName = str(articleName);
   if (!nr) throw new Error('Bitte eine Auftragsnummer eingeben.');
   if (!articleName) throw new Error('Bitte eine Artikelbezeichnung wählen oder eingeben.');
@@ -241,6 +245,7 @@ export function saveOrder({ id, nr, note, articleName, status = 'neu', after = '
   }
   const orderId = id || newId('orders');
   const fields = { nr, note: str(note), articleId: article.id, bestellnr: str(bestellnr), menge: satz, updatedAt: now() };
+  if (prevSatz !== undefined) fields.prevQty = prevSatz; // nur, wenn das Formular das Feld mitschickt
   if (!id) fields.createdAt = now();
   if (!ORDER_STATUSES.includes(status)) status = 'neu';
   const prev = id ? getOrder(id) : null;
@@ -286,7 +291,7 @@ export function deleteOrder(id) {
 
 export const lsTextOf = (a) => str(a?.lsText) || (a ? `Konfektionierung - ${a.name}` : '');
 
-export function saveArticle({ id, name, artNr = '', perPallet = '', lsText = '' }) {
+export function saveArticle({ id, name, artNr = '', perPallet = '', lsText = '', kuli }) {
   name = str(name);
   artNr = str(artNr);
   if (!name) throw new Error('Bitte eine Artikelbezeichnung eingeben.');
@@ -298,6 +303,7 @@ export function saveArticle({ id, name, artNr = '', perPallet = '', lsText = '' 
   if (per === 0) throw new Error('Satz pro Palette: bitte mindestens 1 eingeben (oder leer lassen).');
   const articleId = id || newId('articles');
   const fields = { name, artNr, perPallet: per, lsText: str(lsText), updatedAt: now() };
+  if (kuli !== undefined) fields.kuli = Boolean(kuli);
   if (!id) Object.assign(fields, { materialIds: [], createdAt: now() });
   run(setDoc(doc(db, 'articles', articleId), fields, { merge: true }));
   data.articles.set(articleId, { materialIds: [], ...data.articles.get(articleId), id: articleId, ...fields });
@@ -600,17 +606,24 @@ export const deliveriesOn = (date) => deliveries().filter((d) => d.date === date
 
 /** Satz eines Auftrags: auf Lieferscheinen (geliefert) und noch ohne Lieferschein (offen). */
 export function orderProgress(orderId) {
-  let delivered = 0;
+  const prev = prevQtyOf(orderId);
+  let delivered = prev;
   let open = 0;
   for (const d of deliveriesOfOrder(orderId)) {
     if (d.no) delivered += deliveryQty(d); else open += deliveryQty(d);
   }
-  return { delivered, open, done: delivered + open, total: getOrder(orderId)?.menge || 0 };
+  return { delivered, open, prev, done: delivered + open, total: getOrder(orderId)?.menge || 0 };
 }
+
+/** Vor der App (altes System) schon geliefert. */
+export const prevQtyOf = (orderId) => Number(getOrder(orderId)?.prevQty) || 0;
+/** Kugelschreiber-Auftrag (Artikel als „Kuli“ markiert)? */
+export const isKuliOrder = (o) => Boolean(getArticle(o?.articleId)?.kuli);
 
 /** „Gesamtliefermenge des Auftrages bisher“: Lieferscheine dieses Auftrags vor diesem Tag. */
 /** (Mehrere Lieferscheine am selben Tag: nach Nummer; noch ohne Nummer: alle bisherigen.) */
-export const deliveredBefore = (d) => deliveriesOfOrder(d.orderId)
+/** (Dazu kommt, was vor der App schon geliefert wurde.) */
+export const deliveredBefore = (d) => prevQtyOf(d.orderId) + deliveriesOfOrder(d.orderId)
   .filter((x) => x.no && x.id !== d.id && (!d.no || x.date < d.date || (x.date === d.date && Number(x.no) < Number(d.no))))
   .reduce((sum, x) => sum + deliveryQty(x), 0);
 
