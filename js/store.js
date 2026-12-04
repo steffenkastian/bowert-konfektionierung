@@ -838,13 +838,76 @@ export function archiveNotes(notes, sentTo = '', { replaceVersions = false, lega
       deliveryId: id, no: d.no, version: v, note: frozen, pdf: Bytes.fromUint8Array(pdf), sentTo: str(sentTo), sentAt: now(),
     });
     const all = [...versions, meta];
-    batch.update(doc(db, 'deliveries', id), { versions: all, snap: frozen, updatedAt: now() });
+    // Per Mail verschickt → Versand-Sperre (claimForSending) gleich mit aufheben
+    batch.update(doc(db, 'deliveries', id), { versions: all, snap: frozen, updatedAt: now(), ...(sentTo ? { sending: deleteField() } : {}) });
     Object.assign(d, { versions: all, snap: frozen });
+    if (sentTo) delete d.sending;
   }
   const done = batch.commit();
   run(done);
   emit();
   return done;
+}
+
+// Versand-Sperre: Solange ein Gerät Lieferscheine per Mail verschickt, steht am Lieferschein
+// sending { at, by }. So schickt weder ein zweiter Tipp noch ein zweites Handy denselben Schein noch einmal.
+// Bricht der Versand ab (App geschlossen, Absturz), gibt die Sperre nach SEND_LOCK_MS von selbst frei.
+const SEND_LOCK_MS = 5 * 60_000;
+// Je Browser-Tab (bleibt beim Neuladen gleich – ein abgebrochener Versand im selben Tab sperrt dann nicht)
+const sendSession = (() => {
+  const make = () => crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  try {
+    let id = sessionStorage.getItem('bowert-send-session');
+    if (!id) { id = make(); sessionStorage.setItem('bowert-send-session', id); }
+    return id;
+  } catch { return make(); }
+})();
+
+/**
+ * Lieferscheine vor dem Mailversand sperren (Transaktion, braucht Internet). Übersprungen wird, was laut
+ * Datenbank inzwischen verschickt, geändert, abgerechnet, gelöscht ist oder gerade woanders verschickt wird.
+ * Gibt { claimed: [ids], skipped: [{ no, why }] } zurück.
+ */
+export async function claimForSending(ids) {
+  if (!navigator.onLine) throw new Error('Für den Versand wird eine Internetverbindung gebraucht.');
+  return runTransaction(db, async (tx) => {
+    const snaps = [];
+    for (const id of ids) snaps.push(await tx.get(doc(db, 'deliveries', id)));
+    const claimed = [];
+    const skipped = [];
+    snaps.forEach((snap, i) => {
+      const local = data.deliveries.get(ids[i]);
+      const no = local?.no || '?';
+      if (!snap.exists()) { skipped.push({ no, why: 'gelöscht' }); return; }
+      const d = snap.data();
+      const lock = d.sending;
+      if (invoiceOf(d)) skipped.push({ no, why: 'abgerechnet' });
+      else if (!['erstellt', 'geaendert'].includes(deliveryState(d))) skipped.push({ no, why: 'schon verschickt' });
+      else if (lock && lock.by !== sendSession && Date.now() - Date.parse(lock.at) < SEND_LOCK_MS) {
+        skipped.push({ no, why: 'wird gerade von einem anderen Gerät verschickt' });
+      } else if (deliveryQty(d) !== deliveryQty(local) || deliveryPallets(d) !== deliveryPallets(local)) {
+        skipped.push({ no, why: 'gerade geändert – bitte neu laden' });
+      } else {
+        tx.update(snap.ref, { sending: { at: now(), by: sendSession } });
+        claimed.push(ids[i]);
+      }
+    });
+    return { claimed, skipped };
+  });
+}
+
+/** Versand-Sperre aufheben (Versand fehlgeschlagen – darf gleich noch einmal versucht werden). */
+export function releaseSending(ids) {
+  const batch = writeBatch(db);
+  let n = 0;
+  for (const id of ids) {
+    const d = data.deliveries.get(id);
+    if (!d || invoiceOf(d)) continue;
+    batch.update(doc(db, 'deliveries', id), { sending: deleteField() });
+    delete d.sending;
+    n += 1;
+  }
+  if (n) run(batch.commit());
 }
 
 /** Archiviertes PDF einer Fassung laden. */

@@ -1645,7 +1645,7 @@ function palletBox(o) {
         <span class="today-ls">noch ohne Lieferschein</span>${icon.chevron}</a>` : ''}
     ${todayNotes.map((d) => `<a class="today-line" href="#/lieferschein/${d.id}">
         <span><b>Heute:</b> ${palLabel(store.deliveryPallets(d))} · ${fmtN(store.deliveryQty(d))} Satz</span>
-        <span class="today-ls">Lieferschein ${esc(d.no)} · ${STATE_TEXT[store.deliveryState(d)]}</span>${icon.chevron}</a>`).join('')}
+        <span class="today-ls">Lieferschein ${esc(d.no)} · ${STATE_TEXT[shownState(d)]}</span>${icon.chevron}</a>`).join('')}
   </section>`;
 }
 
@@ -1675,7 +1675,7 @@ function deliveryRow(d, { showDate = false } = {}) {
     href: `#/lieferschein/${d.id}`,
     title: d.no ? `Nr. ${esc(d.no)}` : `Auftrag ${esc(nr)}`,
     sub: esc(sub),
-    tag: store.invoiceOf(d) ? '<span class="tag tag-ok">abgerechnet</span>' : STATE_TAG[store.deliveryState(d)],
+    tag: store.invoiceOf(d) ? '<span class="tag tag-ok">abgerechnet</span>' : STATE_TAG[shownState(d)],
   });
 }
 
@@ -1746,12 +1746,13 @@ async function sharePdf(list) {
 
 // ---------- Versand per Mail + Archiv ----------
 
-const STATE_TEXT = { offen: 'ohne Lieferschein', erstellt: 'nicht verschickt', geaendert: 'geändert', verschickt: 'verschickt' };
+const STATE_TEXT = { offen: 'ohne Lieferschein', erstellt: 'nicht verschickt', geaendert: 'geändert', verschickt: 'verschickt', senden: 'wird verschickt …' };
 const STATE_TAG = {
   offen: '<span class="tag">ohne Lieferschein</span>',
   erstellt: '<span class="tag">nicht verschickt</span>',
   geaendert: '<span class="tag tag-warn">geändert</span>',
   verschickt: '<span class="tag tag-ok">verschickt</span>',
+  senden: '<span class="tag">wird verschickt …</span>',
 };
 const canAutoSend = () => Boolean(store.mailService() && store.lsMailTo());
 const MAX_FILES_PER_MAIL = 5; // so wie im Apps Script (mail/Code.gs)
@@ -1763,6 +1764,15 @@ async function notePdf(d) {
   return { id: d.id, note, pdf: bytes, file: new File([bytes], `Lieferschein_${note.no}.pdf`, { type: 'application/pdf' }) };
 }
 
+/**
+ * Lieferscheine, die dieses Gerät gerade verschickt. Solange zeigt die App „Wird verschickt …“ statt eines
+ * Senden-Knopfs – sonst ließe sich ein Schein, der noch auf seine Mail wartet, ein zweites Mal verschicken.
+ */
+const sendingIds = new Set();
+const SENDING_BTN = (cls) => `<button type="button" class="btn ${cls} btn-block" disabled><span class="spinner small"></span><span>Wird verschickt …</span></button>`;
+/** Status für die Anzeige (inkl. „wird verschickt“). */
+const shownState = (d) => (sendingIds.has(d.id) ? 'senden' : store.deliveryState(d));
+
 /** Lieferscheine per Mail verschicken (je Lieferschein ein PDF-Anhang) und die Fassung archivieren. */
 async function sendNotes(list, btn) {
   const to = store.lsMailTo();
@@ -1770,14 +1780,37 @@ async function sendNotes(list, btn) {
     toast('Für den Versand unter ⚙ Mehr den Mailversand und die Empfänger für Lieferscheine eintragen.', 'error');
     return false;
   }
-  list = list.filter((d) => d.no).sort((a, b) => String(a.no).localeCompare(String(b.no)));
-  if (!list.length) return false;
+  // Aktueller Stand: nur, was in dieser Fassung noch nicht verschickt ist und nicht schon unterwegs
+  list = list.map((d) => store.getDelivery(d.id))
+    .filter((d) => d?.no && ['erstellt', 'geaendert'].includes(store.deliveryState(d)));
+  const busy = list.some((d) => sendingIds.has(d.id));
+  list = list.filter((d) => !sendingIds.has(d.id)).sort((a, b) => String(a.no).localeCompare(String(b.no)));
+  if (!list.length) {
+    toast(busy ? 'Wird schon verschickt …' : 'Schon verschickt.');
+    return false;
+  }
+  const ids = list.map((d) => d.id);
+  for (const id of ids) sendingIds.add(id);
+  scheduleRefresh();
   const label = btn?.innerHTML;
   if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner small"></span><span>Wird verschickt …</span>'; }
   let sent = 0;
+  let pending = []; // gesperrt, aber noch nicht verschickt → bei Abbruch Sperre lösen
+  let skippedText = '';
   try {
+    // Sperre in der Datenbank – schützt auch vor einem zweiten Handy, das gerade dieselben Scheine verschickt
+    const { claimed, skipped } = await store.claimForSending(ids);
+    pending = claimed;
+    skippedText = skipped.map((s) => `${s.no}: ${s.why}`).join(', ');
+    if (!claimed.length) {
+      toast(`Nicht verschickt – ${skippedText}`, 'error');
+      return false;
+    }
     const items = [];
-    for (const d of list) items.push({ ...await notePdf(d), corrected: store.deliveryState(d) === 'geaendert' });
+    for (const id of claimed) {
+      const d = store.getDelivery(id);
+      if (d) items.push({ ...await notePdf(d), corrected: store.deliveryState(d) === 'geaendert' });
+    }
     const parts = Math.ceil(items.length / MAX_FILES_PER_MAIL);
     for (let i = 0; i < items.length; i += MAX_FILES_PER_MAIL) {
       const chunk = items.slice(i, i + MAX_FILES_PER_MAIL);
@@ -1791,16 +1824,21 @@ async function sendNotes(list, btn) {
         + chunk.map((x) => `Lieferschein ${x.note.no} · Auftrag ${x.note.orderNr} · ${x.note.qty} Stück · ${x.note.pallets} Pal.${x.corrected ? ' · korrigiert' : ''}`).join('\n')
         + '\n\nViele Grüße\ndas BO-WERT Konfektionierungsteam';
       await callMailService({ to, subject, body, files: chunk.map((x) => x.file) });
-      store.archiveNotes(chunk, to);
+      store.archiveNotes(chunk, to); // hebt auch die Sperre auf
+      pending = pending.filter((id) => !chunk.some((x) => x.id === id));
       sent += chunk.length;
     }
-    toast(`${plural(sent, 'Lieferschein', 'Lieferscheine')} verschickt an ${to}`);
+    toast(`${plural(sent, 'Lieferschein', 'Lieferscheine')} verschickt an ${to}${skippedText ? ` · nicht verschickt: ${skippedText}` : ''}`,
+      skippedText ? 'error' : 'ok');
     return true;
   } catch (ex) {
     console.error(ex);
     toast(`Versand fehlgeschlagen${sent ? ` nach ${sent} Lieferscheinen` : ''}: ${ex.message}`, 'error');
     return false;
   } finally {
+    store.releaseSending(pending);
+    for (const id of ids) sendingIds.delete(id);
+    scheduleRefresh();
     if (btn?.isConnected) { btn.disabled = false; btn.innerHTML = label; }
   }
 }
@@ -1873,7 +1911,8 @@ function viewDeliveries(query) {
           || (a.date || '').localeCompare(b.date || '')) : [];
         const openOrders = new Set(open.map((d) => d.orderId)).size;
         const done = store.deliveriesOn(date).filter((d) => d.no).sort((a, b) => String(a.no).localeCompare(String(b.no)));
-        const unsent = done.filter((d) => ['erstellt', 'geaendert'].includes(store.deliveryState(d)));
+        const sending = done.some((d) => sendingIds.has(d.id));
+        const unsent = sending ? [] : done.filter((d) => ['erstellt', 'geaendert'].includes(store.deliveryState(d)));
         const qty = done.reduce((s, d) => s + store.deliveryQty(d), 0);
         const pallets = done.reduce((s, d) => s + store.deliveryPallets(d), 0);
         const openQty = open.reduce((s, d) => s + store.deliveryQty(d), 0);
@@ -1891,8 +1930,9 @@ function viewDeliveries(query) {
             ${done.length ? `${sectionTitle(isToday ? 'Heute erstellt' : 'Lieferscheine', done.length)}
               <div class="card day-sum"><b>${palLabel(pallets)}</b><span>${fmtN(qty)} Satz · ${plural(done.length, 'Lieferschein', 'Lieferscheine')}</span></div>
               <ul class="card list">${done.map((d) => deliveryRow(d)).join('')}</ul>
-              ${unsent.length && canAutoSend() ? `<button type="button" class="btn ${open.length ? 'btn-secondary' : 'btn-primary'} btn-block" id="send-all">${icon.send}<span>${unsent.length === 1 ? 'Lieferschein senden' : `${unsent.length} Lieferscheine senden`}</span></button>` : ''}
-              <button type="button" class="btn ${open.length || (unsent.length && canAutoSend()) ? 'btn-secondary' : 'btn-primary'} btn-block" id="share-all">${icon.share}<span>${done.length === 1 ? 'PDF teilen / drucken' : `PDF mit allen ${done.length} teilen / drucken`}</span></button>
+              ${sending ? SENDING_BTN(open.length ? 'btn-secondary' : 'btn-primary')
+                : unsent.length && canAutoSend() ? `<button type="button" class="btn ${open.length ? 'btn-secondary' : 'btn-primary'} btn-block" id="send-all">${icon.send}<span>${unsent.length === 1 ? 'Lieferschein senden' : `${unsent.length} Lieferscheine senden`}</span></button>` : ''}
+              <button type="button" class="btn ${open.length || sending || (unsent.length && canAutoSend()) ? 'btn-secondary' : 'btn-primary'} btn-block" id="share-all">${icon.share}<span>${done.length === 1 ? 'PDF teilen / drucken' : `PDF mit allen ${done.length} teilen / drucken`}</span></button>
               ${canAutoSend() ? `<p class="hint center">Versand an ${esc(store.lsMailTo())}</p>`
                 : '<p class="hint center">Automatisch verschicken: unter ⚙ Mehr Mailversand und Empfänger für Lieferscheine eintragen.</p>'}` : ''}
             ${add}
@@ -1950,7 +1990,8 @@ function viewDelivery(id) {
         ${kv('Liefermenge', `${fmtN(n.prev)} + ${fmtN(n.qty)} = <b>${fmtN(n.prev + n.qty)}</b>${n.total ? ` von ${fmtN(n.total)}` : ''}`)}
         ${d.no ? kv('Erstellt', fmtDay(d.createdOn)) : ''}
       </div>
-      ${d.no && !inv && canAutoSend() && st !== 'verschickt' ? `<button type="button" class="btn btn-primary btn-block" id="send">${icon.send}<span>${st === 'geaendert' ? 'Korrigierte Fassung senden' : 'Senden'}</span></button>
+      ${d.no && !inv && canAutoSend() && st !== 'verschickt' ? `${sendingIds.has(d.id) ? SENDING_BTN('btn-primary')
+          : `<button type="button" class="btn btn-primary btn-block" id="send">${icon.send}<span>${st === 'geaendert' ? 'Korrigierte Fassung senden' : 'Senden'}</span></button>`}
            <p class="hint center">an ${esc(store.lsMailTo())}</p>` : ''}
       ${d.no ? `<button type="button" class="btn ${canAutoSend() && st !== 'verschickt' ? 'btn-secondary' : 'btn-primary'} btn-block" id="share">${icon.share}<span>PDF teilen / drucken</span></button>`
         : `<button type="button" class="btn btn-primary btn-block" id="create" ${n.qty ? '' : 'disabled'}>${icon.check}<span>Lieferschein erstellen</span></button>
